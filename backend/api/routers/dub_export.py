@@ -96,8 +96,22 @@ async def _preserved_background(job: dict, job_id: str, lang: str, *, prepare: b
     entry = (plans.get(lang) or {}) if strategy in {"smart_fit", "stretch_video"} else {}
     directory = os.path.join(_existing_job_dir_or_404(job_id), "exports")
     os.makedirs(directory, exist_ok=True)
+    # Separated vocals locate the original voice around each cue so its first
+    # and last syllables never play beside the dub. Until separation finishes
+    # (and on older jobs) ``vocals_path`` holds the full mix, whose music would
+    # read as voice and widen every edge: use only a real separated stem.
+    vocals = _optional_dub_artifact(job.get("vocals_path"), job_id)
+    if vocals and any(
+        other and os.path.realpath(vocals) == os.path.realpath(other)
+        for other in (job.get("audio_path"), job.get("video_path"))
+    ):
+        vocals = None
     try:
-        return await surgical_background(source, bed, directory, segments, entry.get("plan") or [], float(entry.get("orig_duration") or job.get("duration") or 0))
+        return await surgical_background(
+            source, bed, directory, segments, entry.get("plan") or [],
+            float(entry.get("orig_duration") or job.get("duration") or 0),
+            vocals=vocals,
+        )
     except (ValueError, RuntimeError) as exc:
         # The client shows localized recovery guidance for this code; keep the
         # concrete cause in the log so a diagnostic bundle explains it.

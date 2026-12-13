@@ -43,7 +43,7 @@ def app_client(tmp_path, monkeypatch):
     importlib.reload(_main)
 
     import services.dub_background as background
-    async def fake_background(source, separated, *args):
+    async def fake_background(source, separated, *args, **kwargs):
         return separated
     monkeypatch.setattr(background, "surgical_background", fake_background)
 
@@ -79,6 +79,30 @@ def _seed_job_with_tracks(dc, tmp_path: Path):
         "scene_cuts": [],
     }
     return job_id, job_dir
+
+
+def test_preserved_background_uses_only_separated_vocals(app_client, monkeypatch):
+    """The full-mix ``vocals_path`` fallback must not drive the voice edges:
+    its music would read as speech and widen every dialogue edge."""
+    import asyncio
+    import services.dub_background as background
+
+    _, dc, dx, tmp_path = app_client
+    job_id, job_dir = _seed_job_with_tracks(dc, tmp_path)
+    seen = []
+
+    async def capture(source, separated, *args, vocals=None):
+        seen.append(vocals)
+        return separated
+
+    monkeypatch.setattr(background, "surgical_background", capture)
+    job = dc._dub_jobs[job_id]
+    asyncio.run(dx._preserved_background(job, job_id, "es"))
+    separated = job_dir / "vocals.wav"
+    _make_wav(separated)
+    job["vocals_path"] = str(separated)
+    asyncio.run(dx._preserved_background(job, job_id, "es"))
+    assert seen == [None, str(separated)]
 
 
 class _FakeProc:

@@ -126,6 +126,92 @@ def test_zero_length_plan_entry_does_not_block_the_export(tmp_path):
     assert sf.info(out).duration == pytest.approx(3.5, abs=.01)
 
 
+def _voice(sr, total_s, spans, level=.3):
+    """Mono-in-stereo 220 Hz 'voice' sounding in each (start, end) span."""
+    t = np.arange(int(sr * total_s)) / sr
+    on = np.zeros_like(t)
+    for a, b in spans:
+        on[(t >= a) & (t < b)] = 1
+    wave = (level * np.sin(2 * np.pi * 220 * t) * on).astype('float32')
+    return np.stack([wave, wave], axis=1)
+
+
+def test_original_voice_around_a_cue_never_plays_beside_the_dub(tmp_path):
+    """The original speaker starts 150 ms before the cue and ends 120 ms after
+    it. Outside dialogue the export keeps the ORIGINAL audio, so cue-timed edges
+    played the source-language syllables right before and after every dubbed
+    line. With the separated vocals the edges follow the voice instead."""
+    sr = 48000
+    voice = _voice(sr, 3, [(.85, 2.12)])
+    src, bg, voc = [str(tmp_path / p) for p in ('src.wav', 'bg.wav', 'voc.wav')]
+    sf.write(src, voice, sr, subtype='FLOAT')
+    sf.write(bg, np.zeros_like(voice), sr, subtype='FLOAT')
+    sf.write(voc, voice, sr, subtype='FLOAT')
+    segments = [{'start': 1.0, 'end': 2.0}]
+
+    def peak(path, a, b):
+        x, rate = sf.read(path, dtype='float32')
+        return float(np.abs(x[int(a * rate):int(b * rate)]).max())
+
+    async def run():
+        cue_timed = await surgical_background(src, bg, str(tmp_path), segments, [], 3)
+        follows_voice = await surgical_background(src, bg, str(tmp_path), segments, [], 3, vocals=voc)
+        return cue_timed, follows_voice
+
+    cue_timed, follows_voice = asyncio.run(run())
+    assert cue_timed != follows_voice  # distinct cache entries
+    # Old behaviour (no vocals): the source voice leaks on both sides.
+    assert peak(cue_timed, .86, .99) > .2 and peak(cue_timed, 2.01, 2.11) > .2
+    # Fixed: only the (silent) separated bed plays there.
+    assert peak(follows_voice, .86, .99) < 1e-3
+    assert peak(follows_voice, 2.01, 2.11) < 1e-3
+    # Audio away from dialogue is still the untouched original.
+    assert peak(follows_voice, 2.5, 2.9) == 0.0
+
+
+def test_speech_edges_stop_at_quiet_bounds_and_neighbours(tmp_path):
+    from services.dub_background import EDGE_MAX_S, speech_edges
+
+    sr = 16000
+    # Voice runs 1 s before the first cue, bridges the two cues, and the
+    # second cue's tail is silent.
+    voc = str(tmp_path / 'voc.wav')
+    sf.write(voc, _voice(sr, 6, [(1.0, 3.3)])[:, 0], sr, subtype='FLOAT')
+    edges = speech_edges([(2.0, 3.0), (3.2, 4.0)], voc)
+    first, second = edges
+    assert first[0] == pytest.approx(2.0 - EDGE_MAX_S, abs=.011)   # capped
+    assert first[1] <= 3.2                                         # never into the next cue
+    assert second[0] >= first[1]                                   # disjoint
+    assert second[1] == pytest.approx(4.0)                         # silence: unchanged
+
+
+def test_speech_edges_leave_cues_alone_without_nearby_voice(tmp_path):
+    from services.dub_background import speech_edges
+
+    sr = 16000
+    voc = str(tmp_path / 'voc.wav')
+    sf.write(voc, _voice(sr, 4, [(1.0, 2.0)])[:, 0], sr, subtype='FLOAT')
+    assert speech_edges([(1.0, 2.0)], voc) == [(1.0, 2.0)]
+
+
+def test_extended_edges_duck_the_separation_residue(tmp_path):
+    """In an extended edge no dubbed speech masks the bed, so the separator's
+    residue of the original consonants is lowered there, and only there."""
+    from services.dub_background import EDGE_DUCK_DB
+
+    sr = 48000
+    source = np.full((sr * 3, 2), .5, dtype='float32')
+    bed = np.full_like(source, .1)
+    src, bg, out = [str(tmp_path / p) for p in ('src.wav', 'bg.wav', 'out.wav')]
+    sf.write(src, source, sr, subtype='FLOAT')
+    sf.write(bg, bed, sr, subtype='FLOAT')
+    splice_background(src, bg, out, [(.8, 2.0)], ducked=[(.8, 1.0)])
+    mixed, _ = sf.read(out, dtype='float32')
+    assert mixed[int(.9 * sr), 0] == pytest.approx(.1 * 10 ** (EDGE_DUCK_DB / 20), rel=1e-4)
+    assert mixed[int(1.5 * sr), 0] == pytest.approx(.1)
+    assert mixed[int(.5 * sr), 0] == pytest.approx(.5)
+
+
 def test_splice_does_not_copy_future_dialogue_intervals(tmp_path):
     class IndexedIntervals(list):
         def __getitem__(self, index):
