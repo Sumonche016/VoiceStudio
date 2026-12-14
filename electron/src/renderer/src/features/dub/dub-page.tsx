@@ -19,7 +19,10 @@ import { DubDock, DUB_DOCK_QUERY } from './dub-dock';
 import { DubCast } from './dub-cast-panel';
 import { DubReviewPanel } from './dub-review-panel';
 import { DubPanelHeader } from './dub-panel-header';
-import { UsersIcon } from 'lucide-react';
+import { UsersIcon, ZapIcon } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { QuickDub } from './quick-dub';
+import { setQuickDubMode, useQuickDubMode } from './quick-dub-mode';
 import { castSpeakers } from '@shared/utils/segments';
 import { useMediaQuery } from '@/hooks/use-media-query';
 import { resetForOpenedProject } from './dub-project-opened';
@@ -165,6 +168,7 @@ export function DubPage() {
     projectName,
     actionsInSetup,
   } = model;
+  const quick = useQuickDubMode();
   const docked = useMediaQuery(DUB_DOCK_QUERY) && !landing;
   const setupPanel = (
     <DubSetupSidebar
@@ -346,8 +350,24 @@ export function DubPage() {
           storyOpen={storyOpen}
           switchProjectToggle={switchProjectToggle}
         />
+        {!quick && (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="shrink-0"
+            onClick={() => setQuickDubMode(true)}
+          >
+            <ZapIcon />
+            {t('quickDub.switch_to_quick')}
+          </Button>
+        )}
       </WorkspaceHeader>
-      {docked ? (
+      {quick ? (
+        <QuickDub
+          preview={hasMonitor && <DubMonitor model={model} />}
+          onAdvanced={() => setQuickDubMode(false)}
+        />
+      ) : docked ? (
         <DubDock
           setup={{ content: setupPanel, visible: true }}
           cast={{
