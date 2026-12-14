@@ -22,6 +22,7 @@ from services.segmentation import (
     resplit_segments_by_turns,
     Word,
 )
+from services.reference_edges import REF_TAIL_SILENCE_S
 from services.speaker_clone import (
     ADJACENT_TURN_GUARD_S,
     MIN_SLICE_DURATION_S,
@@ -341,9 +342,10 @@ def test_short_turn_speaker_gets_a_clean_clone(tmp_path):
     ref, _ = sf.read(clones["Speaker 2"]["ref_audio"], dtype="float32")
     assert not np.any(np.isclose(ref, A_LEVEL, atol=1e-3)), "Speaker 1 bled into Speaker 2"
     assert np.isclose(ref, B_LEVEL, atol=1e-3).sum() / SR >= 3.0
-    # Each reply loses the guard next to Speaker 1's line.
+    # Each reply loses the guard next to Speaker 1's line; the reference ends
+    # in REF_TAIL_SILENCE_S of silence (services/reference_edges.py).
     assert clones["Speaker 2"]["duration"] == pytest.approx(
-        4 * (1.3 - (ADJACENT_TURN_GUARD_S - 0.1)) + 3 * 0.02, abs=0.01)
+        4 * (1.3 - (ADJACENT_TURN_GUARD_S - 0.1)) + 3 * 0.02 + REF_TAIL_SILENCE_S, abs=0.01)
     sources = build_cast_sources(segments, clones, {})
     assert set(sources) == {"Speaker 1", "Speaker 2"}
 

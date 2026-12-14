@@ -27,6 +27,8 @@ import os
 import numpy as np
 import soundfile as sf
 
+from services.reference_edges import reference_clip, with_tail_silence
+
 logger = logging.getLogger("omnivoice.speaker_clone")
 
 MIN_REF_DURATION_S = 5.0   # below this the clone is thin and unstable
@@ -145,7 +147,7 @@ def extract_speaker_clones(
             )
             continue
 
-        ref_audio_np = _concat_slices(audio, sr, chosen)
+        ref_audio_np, edge_trimmed = _concat_slices(audio, sr, chosen, segments)
         if ref_audio_np.size == 0:
             continue
 
@@ -159,7 +161,7 @@ def extract_speaker_clones(
                 raise
             continue
 
-        if any(seg.get("text") is None for _, seg in chosen):
+        if edge_trimmed or any(seg.get("text") is None for _, seg in chosen):
             # A trimmed slice without word timestamps: its transcript is
             # unknown, so leave it empty for the engine to transcribe (#3419).
             ref_text = ""
@@ -228,11 +230,15 @@ def extract_segment_refs(
             # this line's dub would sound like a blend of them. The line uses
             # its speaker's pooled reference instead.
             continue
-        s = max(0, int(start * sr))
-        e = min(audio.size, int(end * sr))
-        if e <= s:
+        if min(audio.size / sr, end) <= max(0.0, start):
             continue
-        clip = audio[s:e].astype(np.float32, copy=False)
+        floor, ceiling = reference_bounds(seg, segments)
+        clip, edge_trimmed = reference_clip(
+            audio, sr, max(0.0, start), min(audio.size / sr, end), floor=floor, ceiling=ceiling
+        )
+        if edge_trimmed and clip.size / sr < MIN_SEGMENT_REF_DURATION_S:
+            continue  # a cut-back left too little to clone from
+        clip = with_tail_silence(clip, sr)
         ref_path = os.path.join(out_dir, f"seg_ref_{_safe_name(seg_id)}.wav")
         try:
             sf.write(ref_path, clip, sr)
@@ -242,7 +248,9 @@ def extract_segment_refs(
         # The vocals slice is source-language audio, so the matching
         # reference transcript is the SOURCE text (text_original), not the
         # translated `text`. Falls back to text only if no original is kept.
-        ref_text = (seg.get("text_original") or seg.get("text") or "").strip()
+        # Speech cut away at an edge: the line's text no longer matches the clip,
+        # so the engine transcribes it instead.
+        ref_text = "" if edge_trimmed else (seg.get("text_original") or seg.get("text") or "").strip()
         out[seg_id] = {
             "ref_audio": ref_path,
             "ref_text": ref_text,
@@ -504,21 +512,51 @@ def _pick_short_turn_slices(
     return picked
 
 
-def _concat_slices(audio: np.ndarray, sr: int, picked: list[tuple[int, dict]]) -> np.ndarray:
-    """Concatenate the picked segment audio slices into one reference array."""
+def reference_bounds(seg: dict, all_segments: list[dict]) -> tuple[float, float]:
+    """How far ``seg``'s reference edges may move: to the neighbouring cues,
+    staying ADJACENT_TURN_GUARD_S clear of another speaker's turn."""
+    start = float(seg.get("start", 0.0))
+    end = float(seg.get("end", 0.0))
+    speaker = seg.get("speaker_id") or "Speaker 1"
+    floor, ceiling = 0.0, float("inf")
+    for other in all_segments:
+        o_start = float(other.get("start", 0.0))
+        o_end = float(other.get("end", 0.0))
+        if o_start == start and o_end == end:
+            continue
+        guard = 0.0 if (other.get("speaker_id") or "Speaker 1") == speaker else ADJACENT_TURN_GUARD_S
+        if o_end <= start + 1e-6:
+            floor = max(floor, o_end + guard)
+        if o_start >= end - 1e-6:
+            ceiling = min(ceiling, o_start - guard)
+    return min(floor, start), max(ceiling, end)
+
+
+def _concat_slices(
+    audio: np.ndarray,
+    sr: int,
+    picked: list[tuple[int, dict]],
+    all_segments: list[dict] | None = None,
+) -> tuple[np.ndarray, bool]:
+    """Concatenate the picked segment audio slices into one reference array.
+
+    Every slice is cut at clean edges (``reference_clip``) and the reference
+    ends in silence. Returns the array and whether any slice lost speech at an
+    edge, which makes the chosen cues' transcript inexact."""
     parts: list[np.ndarray] = []
+    trimmed = False
     for _, seg in picked:
-        start = int(float(seg.get("start", 0.0)) * sr)
-        end = int(float(seg.get("end", 0.0)) * sr)
-        if start < 0:
-            start = 0
-        if end > audio.size:
-            end = audio.size
+        start = max(0.0, float(seg.get("start", 0.0)))
+        end = min(audio.size / sr, float(seg.get("end", 0.0)))
         if end <= start:
             continue
-        parts.append(audio[start:end])
+        floor, ceiling = reference_bounds(seg, all_segments or [])
+        clip, cut = reference_clip(audio, sr, start, end, floor=floor, ceiling=ceiling)
+        if clip.size:
+            parts.append(clip)
+            trimmed = trimmed or cut
     if not parts:
-        return np.zeros(0, dtype=np.float32)
+        return np.zeros(0, dtype=np.float32), False
     # A 20 ms silence pad between slices keeps the TTS reference clean and
     # gives the phoneme aligner something to anchor on at the boundary.
     gap = np.zeros(int(0.02 * sr), dtype=np.float32)
@@ -526,8 +564,8 @@ def _concat_slices(audio: np.ndarray, sr: int, picked: list[tuple[int, dict]]) -
     for i, part in enumerate(parts):
         if i > 0:
             out.append(gap)
-        out.append(part.astype(np.float32, copy=False))
-    return np.concatenate(out)
+        out.append(part)
+    return with_tail_silence(np.concatenate(out), sr), trimmed
 
 
 def _safe_name(speaker_id: str) -> str:

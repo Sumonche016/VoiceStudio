@@ -385,8 +385,10 @@ async def _paired_subtitle_rows(source, translated):
 async def dub_import_paired_srt(job_id: str, file: UploadFile = File(...),
                                 translated: UploadFile = File(...), target: str = Form(...)):
     """Import corresponding source and translated cues against prepared media."""
+    from services.reference_edges import reference_clip, with_tail_silence
     from services.speaker_clone import (
         MAX_REF_DURATION_S, MIN_SEGMENT_REF_DURATION_S, auto_profile_id, build_cast_sources,
+        reference_bounds,
     )
 
     _safe_lang_or_400(target)
@@ -416,13 +418,29 @@ async def dub_import_paired_srt(job_id: str, file: UploadFile = File(...),
                     duration = round(row["end"] - row["start"], 3)  # Subtitle timestamps use milliseconds.
                     if not MIN_SEGMENT_REF_DURATION_S <= duration <= MAX_REF_DURATION_S:
                         continue
-                    source.seek(start)
-                    samples = source.read(end - start, dtype="float32", always_2d=True)
+                    # Read the cue plus the room its edges may move into, then cut
+                    # at clean edges (a mid-sound cut makes every dubbed line
+                    # open with a blip; services/reference_edges.py).
+                    # The window reaches past the bounds (read-only) so a voice that
+                    # carries on across a bound is recognised as mid-sound.
+                    floor, ceiling = reference_bounds(row, rows)
+                    sr = source.samplerate
+                    lo = max(0, round((row["start"] - 0.6) * sr))
+                    hi = min(len(source), round((row["end"] + 0.6) * sr))
+                    source.seek(lo)
+                    window = source.read(hi - lo, dtype="float32", always_2d=True).mean(axis=1)
+                    clip, trimmed = reference_clip(
+                        window, sr, row["start"] - lo / sr, min(row["end"], hi / sr) - lo / sr,
+                        floor=floor - lo / sr, ceiling=ceiling - lo / sr,
+                    )
+                    if trimmed and clip.size / sr < MIN_SEGMENT_REF_DURATION_S:
+                        continue
                     key = str(row["id"])
                     path = os.path.join(run_dir, f"seg_ref_{key}.wav")
-                    _safe_soundfile_write(path, samples.mean(axis=1), source.samplerate)
+                    _safe_soundfile_write(path, with_tail_silence(clip, sr), sr)
                     refs[key] = {
-                        "ref_audio": path, "ref_text": row["text_original"], "duration": duration,
+                        "ref_audio": path, "ref_text": "" if trimmed else row["text_original"],
+                        "duration": duration,
                         "source_start": row["start"], "source_end": row["end"],
                     }
                     row["profile_id"] = auto_profile_id(row["speaker_id"])

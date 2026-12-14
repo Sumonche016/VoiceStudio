@@ -199,7 +199,8 @@ def test_paired_subtitles_cut_source_audio_and_keep_both_texts(tmp_path, monkeyp
     from api.routers import dub_core
 
     audio = tmp_path / "source.wav"
-    sf.write(audio, np.linspace(-0.5, 0.5, 17000), 1000)
+    # Never silent: a zero crossing would be a pause the reference may end at.
+    sf.write(audio, np.linspace(0.1, 0.5, 17000), 1000)
     job = {"audio_path": str(audio), "duration": 17}
     monkeypatch.setitem(dub_core._dub_jobs, "paired", job)
     monkeypatch.setattr(dub_core, "_safe_job_dir", lambda _: str(tmp_path))
@@ -225,7 +226,14 @@ def test_paired_subtitles_cut_source_audio_and_keep_both_texts(tmp_path, monkeyp
     samples, rate = sf.read(ref["ref_audio"])
     original, _ = sf.read(audio)
     assert rate == 1000
-    np.testing.assert_allclose(samples, original[start_ms:end_ms], atol=1e-4)
+    # The cue's audio (no pause anywhere, so its edges stay on the cue), with
+    # faded edges and a silent tail (services/reference_edges.py).
+    from services.reference_edges import REF_FADE_S, REF_TAIL_SILENCE_S
+    tail, fade = round(REF_TAIL_SILENCE_S * rate), round(REF_FADE_S * rate)
+    assert len(samples) == end_ms - start_ms + tail
+    assert not samples[-tail:].any()
+    np.testing.assert_allclose(
+        samples[fade:-tail - fade], original[start_ms + fade:end_ms - fade], atol=1e-4)
 
 
 def test_paired_subtitle_validation_rejects_unrelated_translation():

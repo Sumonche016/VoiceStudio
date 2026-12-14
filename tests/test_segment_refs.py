@@ -9,6 +9,7 @@ import pytest
 import soundfile as sf
 
 from services import speaker_clone
+from services.reference_edges import REF_TAIL_SILENCE_S
 from services.speaker_clone import (
     MIN_SEGMENT_REF_DURATION_S,
     extract_segment_refs,
@@ -35,8 +36,9 @@ def test_long_segments_get_their_own_ref(tmp_path, vocals):
     assert os.path.exists(out["a"]["ref_audio"])
     # Reference transcript is the SOURCE text, not the translation.
     assert out["a"]["ref_text"] == "first line"
-    assert out["a"]["duration"] == pytest.approx(4.0, abs=0.05)
-    assert out["b"]["duration"] == pytest.approx(4.5, abs=0.05)
+    # Durations include the silent tail every reference ends with.
+    assert out["a"]["duration"] == pytest.approx(4.0 + REF_TAIL_SILENCE_S, abs=0.05)
+    assert out["b"]["duration"] == pytest.approx(4.5 + REF_TAIL_SILENCE_S, abs=0.05)
 
 
 def test_short_segment_is_omitted_for_fallback(tmp_path, vocals):
@@ -65,7 +67,7 @@ def test_clip_clamped_to_audio_bounds(tmp_path, vocals):
     # end beyond the 20 s file → clamped, still produced.
     segs = [{"start": 18.0, "end": 25.0, "text": "t", "text_original": "tail"}]
     out = extract_segment_refs(vocals, segs, str(tmp_path), seg_ids=["t"])
-    assert out["t"]["duration"] == pytest.approx(2.0, abs=0.05)  # 18→20
+    assert out["t"]["duration"] == pytest.approx(2.0 + REF_TAIL_SILENCE_S, abs=0.05)  # 18→20
 
 
 def test_missing_vocals_returns_empty(tmp_path):
